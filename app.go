@@ -46,6 +46,7 @@ type Presence struct {
 	Voice string `json:"voice"`
 	Muted bool   `json:"muted"`
 	Share Share  `json:"share"`
+	Cam   bool   `json:"cam"`
 }
 
 // Wire is a message between two peers.
@@ -460,7 +461,7 @@ func (a *App) pushState() {
 	sort.Slice(ps, func(i, j int) bool { return ps[i].IP < ps[j].IP })
 	st := map[string]any{"t": "state", "status": a.status, "error": a.lastErr, "me": a.me, "ip": a.selfIP.String(),
 		"server": cmp.Or(a.cfg.Control, defaultControl), "access": a.access, "peers": ps, "channels": channels, "rooms": rooms, "control": a.control.view(),
-		"viewers": a.media.viewerIPs(), "canBeControlled": injectorSupported}
+		"viewers": a.media.viewerIPs(), "watching": a.media.watchViews(), "canBeControlled": injectorSupported}
 	ui := a.ui
 	a.mu.Unlock()
 	if ui != nil {

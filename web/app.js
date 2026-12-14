@@ -1,7 +1,9 @@
 'use strict';
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
-let ws, S = null, channel = 'general', msgs = [], pc, micTx, screenTx, stream = null, mic = null, watching = '', bitrate = 0, lastSlow = 0;
+let ws, S = null, channel = 'general', msgs = [], pc, micTx, mic = null;
+// What we send: the stream, its WebRTC sender, the rate we want and the rate we're at.
+const out = { screen: { scale: 1 }, cam: { scale: 1 } };
 const slotRx = {}, audioEls = {}, vols = {}, talking = {};
 
 const send = m => ws?.readyState === 1 && ws.send(JSON.stringify(m));
@@ -12,7 +14,7 @@ function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
   ws.onopen = () => { msgs = []; startPC(); };
   ws.onclose = e => {
-    stopShare(false); stopMic(); closeStage(false);
+    stopShare(false); stopCam(false); stopMic(); S && (S.watching = []); drawTiles();
     if (e.code === 4000) { document.body.textContent = 'UnderTalk is open in another window. Reload to use it here.'; return; }
     setTimeout(connect, 1500);
   };
@@ -22,8 +24,7 @@ function connect() {
     else if (m.t === 'msgs') { msgs.push(...m.msgs); msgs.sort((a, b) => a.ts - b.ts); renderLog(); }
     else if (m.t === 'answer') await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
     else if (m.t === 'error' || m.t === 'notice') toast(m.text);
-    else if (m.t === 'watchEnded' && m.peer === watching) { closeStage(false); toast('The screen share ended'); }
-    else if (m.t === 'slow') slower();
+    else if (m.t === 'slow') slower(out[m.kind]);
   };
 }
 
@@ -33,11 +34,12 @@ async function startPC() {
   const p = pc = new RTCPeerConnection();
   micTx = p.addTransceiver('audio', { direction: 'sendonly' });
   for (let i = 0; i < 8; i++) p.addTransceiver('audio', { direction: 'recvonly' });
-  screenTx = p.addTransceiver('video', { direction: 'sendonly' });
-  p.addTransceiver('video', { direction: 'recvonly' });
+  out.screen.tx = p.addTransceiver('video', { direction: 'sendonly' });
+  out.cam.tx = p.addTransceiver('video', { direction: 'sendonly' });
+  for (let i = 0; i < TILES; i++) p.addTransceiver('video', { direction: 'recvonly' });
   p.ontrack = e => {
     const id = e.streams[0].id;
-    if (id === 'screen') { try { e.receiver.jitterBufferTarget = 0; } catch { } $('video').srcObject = e.streams[0]; return; }
+    if (id.startsWith('video')) { const t = tiles[+id.slice(5)]; try { e.receiver.jitterBufferTarget = 0; } catch { } t.rx = e.receiver; t.video.srcObject = e.streams[0]; return; }
     const n = +id.slice(4);
     slotRx[n] = e.receiver;
     audioEls[n]?.remove();
@@ -45,11 +47,11 @@ async function startPC() {
   };
   p.onconnectionstatechange = () => { if (p === pc && p.connectionState === 'failed') { toast('Audio/video link restarted'); startPC().then(reattach); } };
   await p.setLocalDescription(await p.createOffer());
-  send({ t: 'offer', sdp: p.localDescription.sdp });
+  send({ t: 'offer', sdp: p.localDescription.sdp, camMid: out.cam.tx.mid });
 }
 async function reattach() {
   if (mic) await micTx.sender.replaceTrack(mic.getAudioTracks()[0]);
-  if (stream) { await screenTx.sender.replaceTrack(stream.getVideoTracks()[0]); await setRate(bitrate); }
+  for (const o of Object.values(out)) if (o.stream) { await o.tx.sender.replaceTrack(o.stream.getVideoTracks()[0]); await setRate(o, o.want); }
 }
 
 async function joinRoom(room) {
@@ -69,49 +71,116 @@ async function startShare() {
   let s;
   try { s = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: fps, max: fps }, cursor: 'always', displaySurface: 'monitor' }, audio: false }); }
   catch (e) { if (e.name !== 'NotAllowedError') toast('Could not share: ' + e.message); return; }
-  stream = s;
+  const o = out.screen; o.stream = s;
   const track = s.getVideoTracks()[0];
   track.contentHint = fps > 30 ? 'motion' : 'detail';
   track.onended = () => stopShare(true);
-  await screenTx.sender.replaceTrack(track);
+  await o.tx.sender.replaceTrack(track);
   const t = track.getSettings(); // the real size; scaling happens in the encoder
-  bitrate = mbps * 1e6;
-  await setRate(bitrate, Math.max(1, (t.width || width) / width));
+  o.want = mbps * 1e6;
+  await setRate(o, o.want, Math.max(1, (t.width || width) / width));
+  preview();
   send({ t: 'share', share: { on: true, w: t.width || 0, h: t.height || 0, monitor: t.displaySurface === 'monitor' } });
 }
-function stopShare(tell) {
-  if (!stream) return;
-  stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); stream = null;
-  screenTx.sender.replaceTrack(null).catch(() => { });
-  if (tell) send({ t: 'share', share: { on: false } });
+function stop(o) {
+  if (!o.stream) return false;
+  o.stream.getTracks().forEach(t => { t.onended = null; t.stop(); }); o.stream = null;
+  o.tx.sender.replaceTrack(null).catch(() => { });
+  preview();
+  return true;
 }
-let curRate = 0, curScale = 1;
-async function setRate(bps, scale = curScale) {
-  curRate = bps; curScale = scale;
-  const p = screenTx.sender.getParameters();
+function stopShare(tell) { if (stop(out.screen) && tell) send({ t: 'share', share: { on: false } }); }
+async function startCam() {
+  let s;
+  try { s = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } } }); }
+  catch (e) { toast('No camera: ' + e.message); return; }
+  const o = out.cam; o.stream = s;
+  s.getVideoTracks()[0].onended = () => stopCam(true);
+  await o.tx.sender.replaceTrack(s.getVideoTracks()[0]);
+  o.want = 1.5e6; await setRate(o, o.want);
+  preview();
+  send({ t: 'cam', on: true });
+}
+function stopCam(tell) { if (stop(out.cam) && tell) send({ t: 'cam', on: false }); }
+// The small window with what the others see of us.
+function preview() {
+  for (const [k, id] of [['screen', 'selfScreen'], ['cam', 'selfCam']]) { const v = $(id); if (v.srcObject !== (out[k].stream || null)) { v.srcObject = out[k].stream || null; v.play().catch(() => { }); } v.parentNode.hidden = !out[k].stream; }
+  $('self').hidden = !out.screen.stream && !out.cam.stream;
+}
+async function setRate(o, bps, scale = o.scale) {
+  o.cur = bps; o.scale = scale;
+  const p = o.tx.sender.getParameters();
   if (!p.encodings?.length) return;
   p.encodings[0].maxBitrate = Math.round(bps); p.encodings[0].scaleResolutionDownBy = scale;
-  await screenTx.sender.setParameters(p).catch(e => console.warn(e));
+  await o.tx.sender.setParameters(p).catch(e => console.warn(e));
 }
 // A viewer fell behind: back off now, then climb again slowly.
-function slower() {
+function slower(o) {
   const now = Date.now();
-  if (!stream || now - lastSlow < 2000) return;
-  lastSlow = now; setRate(Math.max(curRate * .6, 4e5));
+  if (!o?.stream || now - (o.slow || 0) < 2000) return;
+  o.slow = now; setRate(o, Math.max(o.cur * .6, 3e5));
 }
-setInterval(() => { if (stream && curRate < bitrate && Date.now() - lastSlow > 8000) setRate(Math.min(curRate * 1.15, bitrate)); }, 4000);
+setInterval(() => { for (const o of Object.values(out)) if (o.stream && o.cur < o.want && Date.now() - (o.slow || 0) > 8000) setRate(o, Math.min(o.cur * 1.15, o.want)); }, 4000);
 
 // ---------- watching and controlling ----------
-function watch(ip) { if (watching) closeStage(true); watching = ip; send({ t: 'watch', peer: ip }); render(); $('video').play().catch(() => { }); }
-function closeStage(tell) {
-  if (!watching) return;
-  watching = ''; if (tell) send({ t: 'watch', peer: '' });
-  if (document.fullscreenElement) document.exitFullscreen();
-  if (S) render();
+// Screens and cameras open by themselves. Each tile belongs to one video track
+// for good, because moving a playing video around the page interrupts it.
+const TILES = 6, tiles = [], hiddenKeys = new Set(), asked = {};
+let focusKey = '', V = null; // V: the video of the screen we control
+const keyOf = (ip, kind) => ip + ' ' + kind;
+for (let i = 0; i < TILES; i++) {
+  const box = el('div', 'tile'), bar = el('div', 'bar'), name = el('span'), video = el('video');
+  const control = el('button', 'control', 'Request control'), full = el('button', 'full', 'Full screen'), hide = el('button', 'hide', 'Hide');
+  video.autoplay = video.muted = video.playsInline = true; video.tabIndex = 0;
+  bar.append(name, control, full, hide); box.append(bar, video); box.hidden = true; $('stage').append(box);
+  const t = { box, name, video, control, full, hide, key: '' }; tiles.push(t);
+  control.onclick = () => { if (S.control.remoteState) { releaseAll(); send({ t: 'ctl', do: 'release' }); } else { focusKey = t.key; send({ t: 'ctl', do: 'request', peer: t.peer }); } };
+  hide.onclick = () => { hiddenKeys.add(t.key); send({ t: 'watch', peer: t.peer, kind: t.kind, on: false }); if (document.fullscreenElement) document.exitFullscreen(); render(); };
+  full.onclick = async () => {
+    if (document.fullscreenElement) return document.exitFullscreen();
+    await box.requestFullscreen(); navigator.keyboard?.lock?.().catch(() => { }); video.focus();
+  };
+  video.addEventListener('click', () => { if (!active()) { focusKey = focusKey === t.key && t.kind === 'cam' ? '' : t.key; drawTiles(); } });
 }
-const active = () => S && S.control.remoteState === 'active' && S.control.remote === watching;
+// Ask for every picture on offer that we aren't showing and didn't hide.
+function autoWatch() {
+  const offered = new Set();
+  for (const p of S.peers) for (const kind of ['screen', 'cam']) {
+    if (!(kind === 'cam' ? p.cam : p.share.on)) continue;
+    const k = keyOf(p.ip, kind); offered.add(k);
+    if (hiddenKeys.has(k) || S.watching.some(w => keyOf(w.peer, w.kind) === k) || Date.now() - (asked[k] || 0) < 3000) continue;
+    asked[k] = Date.now(); send({ t: 'watch', peer: p.ip, kind, on: true });
+    setTimeout(() => S && S.status === 'online' && autoWatch(), 3100);
+  }
+  for (const k of hiddenKeys) if (!offered.has(k)) hiddenKeys.delete(k);
+}
+function drawTiles() {
+  const list = S?.watching || [], c = S?.control || {};
+  for (const [i, t] of tiles.entries()) {
+    const w = list.find(w => w.slot === i), p = w && S.peers.find(p => p.ip === w.peer), key = w ? keyOf(w.peer, w.kind) : '';
+    if (key && key !== t.key) t.video.play().catch(() => { });
+    Object.assign(t, { key, peer: w?.peer, kind: w?.kind });
+    t.box.hidden = !w;
+    if (!w) continue;
+    const mine = c.remote === w.peer && w.kind === 'screen', st = mine ? c.remoteState : '';
+    if (st === 'active') focusKey = key;
+    t.name.textContent = nameOf(w.peer) + (w.kind === 'cam' ? '' : st === 'active' ? "'s screen: you have control" : "'s screen");
+    t.control.hidden = w.kind !== 'screen' || !p?.share.monitor || (!!c.remoteState && !mine);
+    t.control.textContent = st === 'active' ? 'Give back control' : st === 'asked' ? 'Cancel request' : 'Request control';
+    t.box.classList.toggle('active', st === 'active');
+  }
+  const shown = tiles.filter(t => t.key);
+  // One large picture: the chosen one, else a shared screen. Cameras alone share the space.
+  const big = shown.find(t => t.key === focusKey) || shown.find(t => t.kind === 'screen') || (shown.length === 1 ? shown[0] : null);
+  for (const t of tiles) t.box.classList.toggle('big', t === big);
+  $('stage').hidden = !shown.length;
+  $('stage').className = big ? (shown.length > 1 ? 'focus' : 'one') : 'grid';
+  $('stage').style.setProperty('--rest', Math.max(1, shown.length - 1));
+  $('stage').style.setProperty('--cols', Math.ceil(Math.sqrt(shown.length)));
+  V = c.remoteState === 'active' ? shown.find(t => t.peer === c.remote && t.kind === 'screen')?.video || null : null;
+}
+const active = () => !!V;
 const input = i => send({ t: 'input', input: i });
-const V = $('video');
 function pos(e) {
   const r = V.getBoundingClientRect(), k = Math.min(r.width / V.videoWidth, r.height / V.videoHeight);
   const w = V.videoWidth * k, h = V.videoHeight * k;
@@ -120,7 +189,7 @@ function pos(e) {
 }
 const downKeys = new Set(), downBtns = new Set();
 let moveEv = null, lastPos = { x: .5, y: .5 };
-function flushMove() { if (!moveEv) return; lastPos = pos(moveEv); moveEv = null; if (active()) input({ k: 'move', x: lastPos.x, y: lastPos.y }); }
+function flushMove() { const e = moveEv; moveEv = null; if (e && active()) { lastPos = pos(e); input({ k: 'move', x: lastPos.x, y: lastPos.y }); } }
 // Every pointer event carries the full set of held buttons, so compare with
 // what we last sent. That also covers a second button pressed during a drag.
 function buttons(e) {
@@ -133,34 +202,31 @@ function buttons(e) {
     moveEv = null; lastPos = p; input({ k: down ? 'down' : 'up', b, x: p.x, y: p.y });
   }
 }
-V.addEventListener('pointerdown', e => { if (!active()) return; e.preventDefault(); V.focus(); V.setPointerCapture(e.pointerId); buttons(e); });
-V.addEventListener('pointerup', e => { if (active()) buttons(e); });
-V.addEventListener('pointercancel', () => releaseAll());
-V.addEventListener('pointermove', e => { if (!active()) return; buttons(e); if (!moveEv) requestAnimationFrame(flushMove); moveEv = e; });
-V.addEventListener('contextmenu', e => { if (active()) e.preventDefault(); });
 let wx = 0, wy = 0;
-V.addEventListener('wheel', e => {
-  if (!active()) return; e.preventDefault();
-  const u = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 : 100;
-  wx += e.deltaX / u; wy += e.deltaY / u;
-  const dx = Math.trunc(wx), dy = Math.trunc(wy); wx -= dx; wy -= dy;
-  if (dx || dy) input({ k: 'wheel', dx, dy });
-}, { passive: false });
-V.addEventListener('keydown', e => { if (!active()) return; e.preventDefault(); downKeys.add(e.code); input({ k: 'key', code: e.code, down: true }); });
-V.addEventListener('keyup', e => { if (downKeys.delete(e.code)) { e.preventDefault(); input({ k: 'key', code: e.code, down: false }); } });
+for (const { video } of tiles) {
+  const on = () => V === video;
+  video.addEventListener('pointerdown', e => { if (!on()) return; e.preventDefault(); V.focus(); V.setPointerCapture(e.pointerId); buttons(e); });
+  video.addEventListener('pointerup', e => { if (on()) buttons(e); });
+  video.addEventListener('pointercancel', () => releaseAll());
+  video.addEventListener('pointermove', e => { if (!on()) return; buttons(e); if (!moveEv) requestAnimationFrame(flushMove); moveEv = e; });
+  video.addEventListener('contextmenu', e => { if (on()) e.preventDefault(); });
+  video.addEventListener('wheel', e => {
+    if (!on()) return; e.preventDefault();
+    const u = e.deltaMode === 1 ? 3 : e.deltaMode === 2 ? 1 : 100;
+    wx += e.deltaX / u; wy += e.deltaY / u;
+    const dx = Math.trunc(wx), dy = Math.trunc(wy); wx -= dx; wy -= dy;
+    if (dx || dy) input({ k: 'wheel', dx, dy });
+  }, { passive: false });
+  video.addEventListener('keydown', e => { if (!on()) return; e.preventDefault(); downKeys.add(e.code); input({ k: 'key', code: e.code, down: true }); });
+  video.addEventListener('keyup', e => { if (downKeys.delete(e.code)) { e.preventDefault(); input({ k: 'key', code: e.code, down: false }); } });
+  video.addEventListener('blur', releaseAll);
+}
 function releaseAll() {
   for (const c of downKeys) input({ k: 'key', code: c, down: false });
   for (const b of downBtns) input({ k: 'up', b, x: lastPos.x, y: lastPos.y });
   downKeys.clear(); downBtns.clear();
 }
-V.addEventListener('blur', releaseAll); addEventListener('blur', releaseAll);
-
-$('control').onclick = () => { if (S.control.remoteState) { releaseAll(); send({ t: 'ctl', do: 'release' }); } else send({ t: 'ctl', do: 'request', peer: watching }); };
-$('unwatch').onclick = () => closeStage(true);
-$('full').onclick = async () => {
-  if (document.fullscreenElement) return document.exitFullscreen();
-  await $('stage').requestFullscreen(); navigator.keyboard?.lock?.().catch(() => { }); V.focus();
-};
+addEventListener('blur', releaseAll);
 
 // ---------- drawing ----------
 const nameOf = ip => S.peers.find(p => p.ip === ip)?.name || ip;
@@ -190,7 +256,10 @@ function render() {
       v.oninput = () => { vols[p.pub] = +v.value; if (audioEls[p.slot]) audioEls[p.slot].volume = +v.value; }; d.append(v);
       if (audioEls[p.slot]) audioEls[p.slot].volume = vols[p.pub] ?? 1;
     }
-    if (!voice && p.share?.on && p.ip) { const b = el('button', '', watching === p.ip ? 'Watching' : 'Watch'); b.disabled = watching === p.ip; b.onclick = () => watch(p.ip); d.append(b); }
+    if (!voice && p.ip) for (const [kind, label, on] of [['screen', 'Show screen', p.share.on], ['cam', 'Show camera', p.cam]]) {
+      const k = keyOf(p.ip, kind); if (!on || !hiddenKeys.has(k)) continue;
+      const b = el('button', '', label); b.onclick = () => { hiddenKeys.delete(k); asked[k] = 0; if (kind === 'screen') focusKey = k; render(); }; d.append(b);
+    }
     return d;
   };
   $('rooms').replaceChildren(...S.rooms.flatMap(r => {
@@ -199,17 +268,13 @@ function render() {
   }));
   $('people').replaceChildren(...(S.peers.length ? S.peers.map(p => person(p)) : [el('div', 'person empty', 'Nobody else yet')]));
   $('mute').setAttribute('aria-pressed', S.me.muted); $('mute').textContent = S.me.muted ? 'Muted' : 'Mute';
-  $('share').textContent = S.me.share.on ? `Stop sharing (${S.viewers.length})` : 'Share screen'; $('share').setAttribute('aria-pressed', S.me.share.on);
-  $('quality').disabled = S.me.share.on;
+  $('share').textContent = S.me.share.on ? 'Stop sharing' : 'Share screen'; $('share').setAttribute('aria-pressed', S.me.share.on);
+  $('qualityRow').hidden = S.me.share.on;
 
-  $('stage').hidden = !watching;
-  if (watching) {
-    const p = S.peers.find(p => p.ip === watching), st = S.control.remoteState;
-    $('stageName').textContent = nameOf(watching) + (st === 'active' ? "'s screen: you have control" : "'s screen");
-    $('control').hidden = !p?.share.monitor;
-    $('control').textContent = st === 'active' ? 'Give back control' : st === 'asked' ? 'Cancel request' : 'Request control';
-    $('stage').classList.toggle('active', active());
-  }
+  $('cam').setAttribute('aria-pressed', S.me.cam); $('cam').textContent = S.me.cam ? 'Camera on' : 'Camera';
+  const seen = [...new Set([...S.viewers.screen, ...S.viewers.cam])].map(nameOf);
+  $('seenBy').textContent = seen.length ? 'Seen by ' + seen.join(', ') : 'Nobody is watching yet';
+  autoWatch(); drawTiles();
   if (active() && !wasActive) { toast('You have control. Click the screen to type.'); V.focus(); }
   if (!active()) { downKeys.clear(); downBtns.clear(); }
   wasActive = active();
@@ -247,5 +312,6 @@ $('copyCode').onclick = async () => { try { await navigator.clipboard.writeText(
 $('setup').onsubmit = e => { e.preventDefault(); send({ t: 'join', name: $('name').value, server: $('server').value, key: $('key').value }); $('key').value = ''; };
 $('composer').onsubmit = e => { e.preventDefault(); if ($('text').value.trim()) send({ t: 'say', channel, text: $('text').value }); $('text').value = ''; };
 $('mute').onclick = () => { const muted = !S.me.muted; mic?.getAudioTracks().forEach(t => t.enabled = !muted); send({ t: 'mute', muted }); };
+$('cam').onclick = () => S.me.cam ? stopCam(true) : startCam();
 $('share').onclick = () => S.me.share.on ? stopShare(true) : startShare();
 connect();

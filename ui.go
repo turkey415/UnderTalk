@@ -38,6 +38,9 @@ type uiMsg struct {
 	Muted   bool   `json:"muted"`
 	SDP     string `json:"sdp"`
 	Share   Share  `json:"share"`
+	On      bool   `json:"on"`
+	Kind    string `json:"kind"`
+	CamMid  string `json:"camMid"`
 	Peer    string `json:"peer"`
 	Do      string `json:"do"`
 	Input   *Input `json:"input"`
@@ -106,10 +109,10 @@ func (a *App) serveUI(w http.ResponseWriter, r *http.Request) {
 func (a *App) uiGone() {
 	a.endControl("The window was closed")
 	a.releaseRemote()
-	a.media.Watch(netip.Addr{})
-	a.media.CloseViewers()
+	a.setPresence(func(p *Presence) { p.Voice, p.Share, p.Cam = "", Share{}, false })
+	a.media.UnwatchAll()
+	a.media.CloseViewers("") // after the change above, or viewers would reconnect
 	a.media.ClosePC()
-	a.setPresence(func(p *Presence) { p.Voice, p.Share = "", Share{} })
 }
 
 func (a *App) onUI(u *uiConn, m *uiMsg) {
@@ -178,7 +181,7 @@ func (a *App) onUI(u *uiConn, m *uiMsg) {
 	case "mute":
 		a.setPresence(func(p *Presence) { p.Muted = m.Muted })
 	case "offer":
-		answer, err := a.media.Offer(m.SDP)
+		answer, err := a.media.Offer(m.SDP, m.CamMid)
 		if err != nil {
 			fail("Audio/video setup failed: " + err.Error())
 			return
@@ -188,15 +191,31 @@ func (a *App) onUI(u *uiConn, m *uiMsg) {
 		if !m.Share.On {
 			m.Share = Share{}
 			a.endControl("The share ended")
-			a.media.CloseViewers()
 		}
 		a.setPresence(func(p *Presence) { p.Share = m.Share })
+		if !m.Share.On {
+			a.media.CloseViewers(kindScreen) // after the change above, or viewers would reconnect
+		}
+	case "cam":
+		a.setPresence(func(p *Presence) { p.Cam = m.On })
+		if !m.On {
+			a.media.CloseViewers(kindCam)
+		}
 	case "watch":
 		ip, _ := netip.ParseAddr(m.Peer)
-		a.media.Watch(ip)
-		if !ip.IsValid() {
+		kind := kindOf(m.Kind)
+		if m.On {
+			a.media.Watch(ip, kind)
+			a.pushState()
+			return
+		}
+		a.mu.Lock()
+		controlled := kind == kindScreen && a.control.remote == ip
+		a.mu.Unlock()
+		if controlled {
 			a.releaseRemote()
 		}
+		a.media.Unwatch(ip, kind)
 	case "ctl":
 		ip, _ := netip.ParseAddr(m.Peer)
 		a.onUIControl(m.Do, ip)

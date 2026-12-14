@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,7 @@ import (
 // It has one WebRTC connection, to this process on the same PC. Media.go moves
 // the packets between that connection and the private network:
 //   voice:  UDP to everyone in the same room
-//   screen: one TCP stream per viewer, skipping to a fresh keyframe when the
+//   screen and camera: one TCP stream per viewer, skipping to a fresh keyframe when the
 //           viewer falls behind, so delay can't build up
 
 // maxBehind is how much video may be unacknowledged before we skip ahead.
@@ -37,14 +38,39 @@ type Media struct {
 	mu       sync.Mutex
 	pc       *webrtc.PeerConnection
 	audio    [maxVoice]*outTrack
-	screen   *outTrack
-	upSSRC   uint32 // our own screen, from the browser
-	lastPLI  time.Time
+	video    [maxVideo]*outTrack
+	up       map[string]*upstream // our own screen and camera, by kind
 	slots    [maxVoice]netip.Addr
 	viewers  map[*viewer]bool
-	watching context.CancelFunc
+	watching [maxVideo]*watch
+}
 
-	remoteKey chan struct{} // our window needs a keyframe from the sharer
+const maxVideo = 6 // other people's screens and cameras shown at once
+
+const (
+	kindScreen = "screen"
+	kindCam    = "cam"
+)
+
+// upstream is one of our own pictures, from the browser.
+type upstream struct {
+	ssrc    uint32
+	lastPLI time.Time
+}
+
+// watch is one picture from a peer, shown on one of the window's video tracks.
+type watch struct {
+	ip     netip.Addr
+	kind   string
+	cancel context.CancelFunc
+	key    chan struct{} // our window needs a keyframe from the sharer
+}
+
+func kindOf(s string) string {
+	if s == kindCam {
+		return kindCam
+	}
+	return kindScreen
 }
 
 // outTrack joins packets from changing senders into one continuous stream.
@@ -94,7 +120,7 @@ func (o *outTrack) restart() {
 }
 
 func NewMedia(a *App) *Media {
-	m := &Media{a: a, viewers: map[*viewer]bool{}, remoteKey: make(chan struct{}, 1)}
+	m := &Media{a: a, viewers: map[*viewer]bool{}, up: map[string]*upstream{kindScreen: {}, kindCam: {}}}
 	me := &webrtc.MediaEngine{}
 	opus := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2, SDPFmtpLine: "minptime=10;useinbandfec=1"}
 	vp8 := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000,
@@ -112,9 +138,11 @@ func NewMedia(a *App) *Media {
 		must(err)
 		m.audio[i] = &outTrack{t: t, step: 960}
 	}
-	t, err := webrtc.NewTrackLocalStaticRTP(vp8, "v", "screen")
-	must(err)
-	m.screen = &outTrack{t: t, step: 3000}
+	for i := range m.video {
+		t, err := webrtc.NewTrackLocalStaticRTP(vp8, "v", "video"+strconv.Itoa(i))
+		must(err)
+		m.video[i] = &outTrack{t: t, step: 3000}
+	}
 	return m
 }
 
@@ -127,7 +155,10 @@ func must(err error) {
 func (m *Media) ClosePC() {
 	m.mu.Lock()
 	pc := m.pc
-	m.pc, m.upSSRC = nil, 0
+	m.pc = nil
+	for _, u := range m.up {
+		u.ssrc = 0
+	}
 	m.mu.Unlock()
 	if pc != nil {
 		pc.Close()
@@ -135,13 +166,14 @@ func (m *Media) ClosePC() {
 }
 
 func (m *Media) Close() {
-	m.Watch(netip.Addr{})
-	m.CloseViewers()
+	m.UnwatchAll()
+	m.CloseViewers("")
 	m.ClosePC()
 }
 
-// Offer answers the window's WebRTC offer.
-func (m *Media) Offer(sdp string) (string, error) {
+// Offer answers the window's WebRTC offer. camMid names the part of it that
+// carries our camera; the other incoming video is our screen.
+func (m *Media) Offer(sdp, camMid string) (string, error) {
 	m.ClosePC()
 	pc, err := m.api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -161,20 +193,28 @@ func (m *Media) Offer(sdp string) (string, error) {
 		}
 		go drain(tr.Sender(), nil)
 	}
-	tr, err := pc.AddTransceiverFromTrack(m.screen.t, sendOnly)
-	if err != nil {
-		return "", err
+	for i, o := range m.video {
+		tr, err := pc.AddTransceiverFromTrack(o.t, sendOnly)
+		if err != nil {
+			return "", err
+		}
+		go drain(tr.Sender(), func() { m.askRemoteKeyframe(i) })
 	}
-	go drain(tr.Sender(), m.askRemoteKeyframe)
-	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+	pc.OnTrack(func(t *webrtc.TrackRemote, rx *webrtc.RTPReceiver) {
 		if t.Kind() == webrtc.RTPCodecTypeAudio {
 			m.readMic(t)
 		} else {
+			kind := kindScreen
+			for _, tr := range pc.GetTransceivers() {
+				if tr.Receiver() == rx && tr.Mid() == camMid {
+					kind = kindCam
+				}
+			}
 			m.mu.Lock()
-			m.upSSRC = uint32(t.SSRC())
+			m.up[kind].ssrc = uint32(t.SSRC())
 			m.mu.Unlock()
-			m.keyframe(true)
-			m.readScreen(t)
+			m.keyframe(kind, true)
+			m.readVideo(t, kind)
 		}
 	})
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}); err != nil {
@@ -316,9 +356,10 @@ func (m *Media) syncVoice() {
 	}
 }
 
-// ---------- our screen, out to viewers ----------
+// ---------- our screen and camera, out to viewers ----------
 
 type viewer struct {
+	kind   string
 	ip     netip.Addr
 	c      *websocket.Conn
 	q      chan []byte
@@ -332,7 +373,7 @@ func isKeyframe(p []byte) bool {
 	return err == nil && v.S == 1 && v.PID == 0 && len(b) > 0 && b[0]&1 == 0
 }
 
-func (m *Media) readScreen(t *webrtc.TrackRemote) {
+func (m *Media) readVideo(t *webrtc.TrackRemote, kind string) {
 	var filler uint16
 	for {
 		p, _, err := t.ReadRTP()
@@ -353,6 +394,9 @@ func (m *Media) readScreen(t *webrtc.TrackRemote) {
 		needKey, slow := false, false
 		m.mu.Lock()
 		for v := range m.viewers {
+			if v.kind != kind {
+				continue
+			}
 			if v.wait && !key {
 				needKey = true
 				continue
@@ -371,36 +415,41 @@ func (m *Media) readScreen(t *webrtc.TrackRemote) {
 		}
 		m.mu.Unlock()
 		if needKey {
-			m.keyframe(false)
+			m.keyframe(kind, false)
 		}
 		if slow {
-			m.a.toUI(map[string]any{"t": "slow"}) // the window lowers its bitrate
+			m.a.toUI(map[string]any{"t": "slow", "kind": kind}) // the window lowers its bitrate
 		}
 	}
 }
 
 // keyframe asks our browser for a full picture, at most twice a second.
-func (m *Media) keyframe(force bool) {
+func (m *Media) keyframe(kind string, force bool) {
 	m.mu.Lock()
-	pc, ssrc := m.pc, m.upSSRC
-	if pc == nil || ssrc == 0 || (!force && time.Since(m.lastPLI) < 500*time.Millisecond) {
+	pc, u := m.pc, m.up[kind]
+	if pc == nil || u.ssrc == 0 || (!force && time.Since(u.lastPLI) < 500*time.Millisecond) {
 		m.mu.Unlock()
 		return
 	}
-	m.lastPLI = time.Now()
+	u.lastPLI = time.Now()
+	ssrc := u.ssrc
 	m.mu.Unlock()
 	_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}})
 }
 
-func (m *Media) acceptable(ip netip.Addr) bool {
+func (m *Media) acceptable(ip netip.Addr, kind string) bool {
 	m.a.mu.Lock()
 	defer m.a.mu.Unlock()
-	return m.a.me.Share.On && m.a.peers[ip] != nil
+	on := m.a.me.Share.On
+	if kind == kindCam {
+		on = m.a.me.Cam
+	}
+	return on && m.a.peers[ip] != nil
 }
 
 func (a *App) acceptScreen(w http.ResponseWriter, r *http.Request) {
-	m, ip := a.media, remoteIP(r)
-	if r.Header.Get("Origin") != "" || !m.acceptable(ip) {
+	m, ip, kind := a.media, remoteIP(r), kindOf(r.URL.Query().Get("kind"))
+	if r.Header.Get("Origin") != "" || !m.acceptable(ip, kind) {
 		http.Error(w, "not sharing", http.StatusForbidden)
 		return
 	}
@@ -409,15 +458,15 @@ func (a *App) acceptScreen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer c.CloseNow()
-	v := &viewer{ip: ip, c: c, q: make(chan []byte, 2048), wait: true}
+	v := &viewer{kind: kind, ip: ip, c: c, q: make(chan []byte, 2048), wait: true}
 	m.mu.Lock()
 	m.viewers[v] = true
 	m.mu.Unlock()
-	if !m.acceptable(ip) { // the share may have ended meanwhile
+	if !m.acceptable(ip, kind) { // the share may have ended meanwhile
 		c.CloseNow()
 	}
 	a.pushState()
-	m.keyframe(false)
+	m.keyframe(kind, false)
 	ctx, cancel := context.WithCancel(a.ctx)
 	go func() {
 		defer c.CloseNow()
@@ -442,7 +491,7 @@ func (a *App) acceptScreen(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if string(b) == "k" {
-			m.keyframe(false)
+			m.keyframe(kind, false)
 		} else if n, err := strconv.ParseUint(string(b), 10, 31); err == nil {
 			v.behind.Add(-int64(n))
 		}
@@ -450,90 +499,146 @@ func (a *App) acceptScreen(w http.ResponseWriter, r *http.Request) {
 	cancel()
 	m.mu.Lock()
 	delete(m.viewers, v)
-	still := false
-	for o := range m.viewers {
-		still = still || o.ip == ip
-	}
 	m.mu.Unlock()
-	if !still {
+	if kind == kindScreen && !m.isViewer(ip) {
 		a.controlPeerGone(ip)
 	}
 	a.pushState()
 }
 
-func (m *Media) CloseViewers() {
+// CloseViewers ends one of our pictures for everyone, or both if kind is "".
+func (m *Media) CloseViewers(kind string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for v := range m.viewers {
-		go v.c.CloseNow()
+		if kind == "" || v.kind == kind {
+			go v.c.CloseNow()
+		}
 	}
 }
 
-func (m *Media) viewerIPs() []string {
+func (m *Media) viewerIPs() map[string][]string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	out := []string{}
+	out := map[string][]string{kindScreen: {}, kindCam: {}}
 	for v := range m.viewers {
-		out = append(out, v.ip.String())
+		if ip := v.ip.String(); !slices.Contains(out[v.kind], ip) {
+			out[v.kind] = append(out[v.kind], ip)
+		}
 	}
 	return out
 }
 
+// isViewer reports whether a peer is watching our screen.
 func (m *Media) isViewer(ip netip.Addr) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for v := range m.viewers {
-		if v.ip == ip {
+		if v.ip == ip && v.kind == kindScreen {
 			return true
 		}
 	}
 	return false
 }
 
-// ---------- someone else's screen, in to our window ----------
+// ---------- other people's screens and cameras, in to our window ----------
 
-func (m *Media) askRemoteKeyframe() {
-	select {
-	case m.remoteKey <- struct{}{}:
-	default:
+func (m *Media) askRemoteKeyframe(slot int) {
+	m.mu.Lock()
+	w := m.watching[slot]
+	m.mu.Unlock()
+	if w != nil {
+		select {
+		case w.key <- struct{}{}:
+		default:
+		}
 	}
 }
 
-// Watch shows one peer's screen; an invalid address stops watching.
-func (m *Media) Watch(ip netip.Addr) {
+type watchView struct {
+	Peer string `json:"peer"`
+	Kind string `json:"kind"`
+	Slot int    `json:"slot"`
+}
+
+func (m *Media) watchViews() []watchView {
 	m.mu.Lock()
-	if m.watching != nil {
-		m.watching()
-		m.watching = nil
+	defer m.mu.Unlock()
+	out := []watchView{}
+	for i, w := range m.watching {
+		if w != nil {
+			out = append(out, watchView{w.ip.String(), w.kind, i})
+		}
 	}
-	if !ip.IsValid() {
-		m.mu.Unlock()
+	return out
+}
+
+// Watch shows a peer's screen or camera on a free video track, if there is one.
+func (m *Media) Watch(ip netip.Addr, kind string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	free := -1
+	for i, w := range m.watching {
+		if w == nil {
+			if free < 0 {
+				free = i
+			}
+		} else if w.ip == ip && w.kind == kind {
+			return
+		}
+	}
+	if free < 0 || !ip.IsValid() {
 		return
 	}
 	ctx, cancel := context.WithCancel(m.a.ctx)
-	m.watching = cancel
-	m.mu.Unlock()
-	go m.watch(ctx, ip)
+	w := &watch{ip: ip, kind: kind, cancel: cancel, key: make(chan struct{}, 1)}
+	m.watching[free] = w
+	go func() {
+		m.receive(ctx, w, m.video[free])
+		cancel()
+		m.mu.Lock()
+		if m.watching[free] == w {
+			m.watching[free] = nil
+		}
+		m.mu.Unlock()
+		if kind == kindScreen {
+			m.a.viewerControlEnded(ip, "The share ended")
+		}
+		m.a.pushState()
+	}()
 }
 
-func (m *Media) watch(ctx context.Context, ip netip.Addr) {
-	ended := func() {
-		if ctx.Err() == nil {
-			m.a.viewerControlEnded(ip, "The share ended")
-			m.a.toUI(map[string]any{"t": "watchEnded", "peer": ip.String()})
+func (m *Media) Unwatch(ip netip.Addr, kind string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, w := range m.watching {
+		if w != nil && w.ip == ip && w.kind == kind {
+			w.cancel() // the slot is freed once the old stream has stopped
 		}
 	}
-	if m.a.peer(ip) == nil {
-		ended()
+}
+
+func (m *Media) UnwatchAll() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, w := range m.watching {
+		if w != nil {
+			w.cancel()
+		}
+	}
+}
+
+// receive copies one picture to the window until either side stops it.
+func (m *Media) receive(ctx context.Context, w *watch, out *outTrack) {
+	if m.a.peer(w.ip) == nil {
 		return
 	}
-	c, err := m.a.dialWS(ip, "/screen")
+	c, err := m.a.dialWS(w.ip, "/screen?kind="+w.kind)
 	if err != nil {
-		ended()
 		return
 	}
 	defer c.CloseNow()
-	m.screen.restart()
+	out.restart()
 	done := make(chan struct{})
 	defer close(done)
 	go func() {
@@ -544,7 +649,7 @@ func (m *Media) watch(ctx context.Context, ip netip.Addr) {
 			case <-ctx.Done():
 				c.CloseNow()
 				return
-			case <-m.remoteKey:
+			case <-w.key:
 				_ = c.Write(ctx, websocket.MessageText, []byte("k"))
 			}
 		}
@@ -553,13 +658,11 @@ func (m *Media) watch(ctx context.Context, ip netip.Addr) {
 	for {
 		_, b, err := c.Read(ctx)
 		if err != nil {
-			ended()
 			return
 		}
-		m.screen.write(b)
+		out.write(b)
 		if got += len(b); got > 32<<10 {
 			if c.Write(ctx, websocket.MessageText, []byte(strconv.Itoa(got))) != nil {
-				ended()
 				return
 			}
 			got = 0

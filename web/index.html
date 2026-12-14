@@ -34,11 +34,19 @@
     <h2>Online</h2><div id="people"></div>
     <div id="dock">
       <div id="meName"></div>
+      <div id="self" hidden>
+        <div class="views">
+          <figure hidden><video id="selfScreen" autoplay muted playsinline></video><figcaption>Your screen</figcaption></figure>
+          <figure hidden><video id="selfCam" autoplay muted playsinline></video><figcaption>Your camera</figcaption></figure>
+        </div>
+        <small id="seenBy"></small>
+      </div>
       <div class="row">
         <button id="mute" aria-pressed="false">Mute</button>
-        <button id="share">Share screen</button>
+        <button id="cam" aria-pressed="false">Camera</button>
       </div>
-      <label>Quality <select id="quality">
+      <button id="share">Share screen</button>
+      <label id="qualityRow">Quality <select id="quality">
         <option value="2.5,30,1280">720p, 2.5 Mbps</option>
         <option value="5,30,1920" selected>1080p 30 fps, 5 Mbps</option>
         <option value="10,60,1920">1080p 60 fps, 10 Mbps</option>
@@ -48,13 +56,7 @@
   </aside>
   <section id="content">
     <div id="banner" hidden role="alert"></div>
-    <div id="stage" hidden>
-      <div id="stageBar"><span id="stageName"></span>
-        <button id="control">Request control</button>
-        <button id="full">Full screen</button>
-        <button id="unwatch">Stop watching</button></div>
-      <video id="video" autoplay playsinline muted tabindex="0"></video>
-    </div>
+    <div id="stage" hidden></div>
     <div id="log" aria-live="polite"></div>
     <form id="composer"><input id="text" maxlength="4000" autocomplete="off" aria-label="Message"><button>Send</button></form>
   </section>
