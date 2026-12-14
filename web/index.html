@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UnderTalk</title>
+<link rel="stylesheet" href="app.css">
+<form id="setup" hidden>
+  <h1>UnderTalk</h1>
+  <p>Join your group's private network.</p>
+  <label>Your name <input id="name" maxlength="24" required autocomplete="off"></label>
+  <label>Server address <input id="server" placeholder="headscale.example.com" required autocomplete="off"></label>
+  <label>Join key <input id="key" type="password" autocomplete="off"></label>
+  <small>Ask whoever runs the server for a key. It's needed only the first time on this PC.</small>
+  <button id="join" class="primary">Join</button>
+  <p id="joinError" role="alert"></p>
+</form>
+<main id="app" hidden>
+  <aside>
+    <h1>UnderTalk</h1>
+    <h2>Channels</h2><nav id="channels"></nav>
+    <h2>Voice</h2><div id="rooms"></div>
+    <h2>Online</h2><div id="people"></div>
+    <div id="dock">
+      <div id="meName"></div>
+      <div class="row">
+        <button id="mute" aria-pressed="false">Mute</button>
+        <button id="share">Share screen</button>
+      </div>
+      <label>Quality <select id="quality">
+        <option value="2.5,30,1280">720p, 2.5 Mbps</option>
+        <option value="5,30,1920" selected>1080p 30 fps, 5 Mbps</option>
+        <option value="10,60,1920">1080p 60 fps, 10 Mbps</option>
+        <option value="15,30,3840">Full size, 15 Mbps</option>
+      </select></label>
+    </div>
+  </aside>
+  <section id="content">
+    <div id="banner" hidden role="alert"></div>
+    <div id="stage" hidden>
+      <div id="stageBar"><span id="stageName"></span>
+        <button id="control">Request control</button>
+        <button id="full">Full screen</button>
+        <button id="unwatch">Stop watching</button></div>
+      <video id="video" autoplay playsinline muted tabindex="0"></video>
+    </div>
+    <div id="log" aria-live="polite"></div>
+    <form id="composer"><input id="text" maxlength="4000" autocomplete="off" aria-label="Message"><button>Send</button></form>
+  </section>
+</main>
+<div id="toast" role="status"></div>
+<div id="audios" hidden></div>
+<script src="app.js"></script>
+</html>
