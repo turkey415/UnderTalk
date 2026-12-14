@@ -6,9 +6,13 @@ Chat, voice and screen sharing, with remote control by permission, over your own
 
 ## Use it
 
-1. In UnderTail, make a join key for each person: single use, with a short expiry.
-2. Run `undertalk.exe` (Windows) or `undertalk-linux`. The window opens in your browser. Chrome or Edge is recommended.
-3. Enter a name, the Headscale address and the key. The key is needed only once and is not saved.
+1. Run `undertalk.exe` (Windows) or `undertalk-linux`. The window opens in your browser. Chrome or Edge is recommended.
+2. Enter a name and press **Ask to join**. The server address is filled in.
+3. The admin presses Approve in UnderTail (Approvals page) after comparing the check code. You get in by yourself, as long as UnderTalk is open.
+
+With a join key made in UnderTail, open "I have a join key" instead; there is no approval step. The key is not saved.
+
+Asking needs UnderTail 0.3 reachable at `<server>/undertail/join` (see its install guide). Without it, UnderTalk shows a registration code to send to the admin, who pastes it into the Approvals page.
 
 Closing the UnderTalk program quits it. Closing just the window leaves voice, ends any share and ends any remote control.
 
@@ -35,7 +39,7 @@ Sound from a shared screen, mouse capture for first-person games, an always-on n
 
 ```sh
 go build .
-(cd e2e && npm i) && go test -v .   # needs Chrome and Node
+(cd e2e && npm i) && go test -v .   # needs Chrome and Node; the access test also needs ../undertail
 ```
 
 The end-to-end test runs three windows over a local network with a fake mic and screen. Remote input goes to a recorder, never to the real desktop.

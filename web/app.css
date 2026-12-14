@@ -7,7 +7,7 @@ button{cursor:pointer}button:hover{border-color:var(--dim)}button:disabled{opaci
 button.primary,button[aria-pressed=true]{background:var(--acc);border-color:var(--acc);color:#1a1307}
 button.bad{background:var(--bad);border-color:var(--bad);color:#fff}
 #setup{max-width:380px;margin:0 auto;padding:12vh 20px;display:grid;gap:14px}
-#setup h1,#setup p{margin:0}#setup label{display:grid;gap:4px}small{color:var(--dim)}#joinError{color:var(--bad)}
+#setup h1,#setup p{margin:0}#fields,#waiting,#sendCode,#haveKey[open]{display:grid;gap:14px}summary{cursor:pointer;color:var(--dim)}#checkCode{font-size:26px;letter-spacing:2px;color:var(--acc)}#setup label{display:grid;gap:4px}small{color:var(--dim)}#joinError{color:var(--bad)}
 main{display:grid;grid-template-columns:250px 1fr;height:100vh}
 aside{background:var(--side);border-right:1px solid var(--line);padding:14px;display:flex;flex-direction:column;overflow:auto}
 aside h1{font-size:19px;margin:0 0 4px}aside h2{font-size:13px;color:var(--dim);font-weight:600;margin:16px 0 5px}

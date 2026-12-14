@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,20 +74,22 @@ type App struct {
 	store   *Store
 	media   *Media
 
-	mu      sync.Mutex
-	cfg     Config
-	ts      *tsnet.Server
-	udp     net.PacketConn
-	ctx     context.Context
-	cancel  context.CancelFunc
-	status  string // setup, joining, online
-	lastErr string
-	selfIP  netip.Addr
-	me      Presence
-	peers   map[netip.Addr]*Peer
-	dialing map[netip.Addr]bool
-	ui      *uiConn
-	control controlState
+	mu         sync.Mutex
+	cfg        Config
+	ts         *tsnet.Server
+	udp        net.PacketConn
+	ctx        context.Context
+	cancel     context.CancelFunc
+	status     string // setup, joining, waiting, online
+	access     *accessView
+	cancelJoin context.CancelFunc
+	lastErr    string
+	selfIP     netip.Addr
+	me         Presence
+	peers      map[netip.Addr]*Peer
+	dialing    map[netip.Addr]bool
+	ui         *uiConn
+	control    controlState
 }
 
 func NewApp(dir string, verbose bool) (*App, error) {
@@ -122,64 +125,81 @@ func (a *App) Close() {
 
 var notHost = regexp.MustCompile(`[^a-z0-9]+`)
 
-// Join connects to the private network. The key is needed only the first time
-// and is never saved by UnderTalk.
+// Join connects to the private network. With no key, and no earlier approval,
+// it asks for access and waits for an admin's answer in UnderTail. Keys are
+// never saved by UnderTalk.
 func (a *App) Join(authKey string) {
+	ctx, cancel := context.WithCancel(a.ctx)
+	defer cancel()
 	a.mu.Lock()
 	if a.status != "setup" {
 		a.mu.Unlock()
 		return
 	}
-	a.status, a.lastErr = "joining", ""
+	a.status, a.lastErr, a.cancelJoin = "joining", "", cancel
 	cfg := a.cfg
 	a.mu.Unlock()
 	a.pushState()
 
-	ts := &tsnet.Server{
-		Dir:        filepath.Join(a.dir, "net"),
-		Hostname:   hostPrefix + strings.Trim(notHost.ReplaceAllString(strings.ToLower(cfg.Name), "-"), "-"),
-		ControlURL: cfg.Control,
-		AuthKey:    authKey,
-		UserLogf:   func(string, ...any) {},
-	}
-	if a.verbose {
-		ts.Logf, ts.UserLogf = log.Printf, log.Printf
-	}
-	fail := func(err error) {
-		ts.Close()
-		log.Print("join: ", err)
+	fail := func(ts *tsnet.Server, err error) {
+		if ts != nil {
+			ts.Close()
+		}
+		if a.ctx.Err() != nil {
+			return
+		}
 		a.mu.Lock()
-		a.status, a.lastErr = "setup", err.Error()
+		a.status, a.lastErr, a.access = "setup", err.Error(), nil
 		a.mu.Unlock()
 		a.pushState()
 	}
-	ctx, cancel := context.WithTimeout(a.ctx, 60*time.Second)
-	defer cancel()
-	st, err := ts.Up(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
-			err = errors.New("could not join: check the server address, and that the join key is unused and not expired")
+	var ts *tsnet.Server
+	for {
+		ts = &tsnet.Server{
+			Dir:        filepath.Join(a.dir, "net"),
+			Hostname:   hostPrefix + strings.Trim(notHost.ReplaceAllString(strings.ToLower(cfg.Name), "-"), "-"),
+			ControlURL: cfg.Control,
+			AuthKey:    authKey,
+			UserLogf:   func(string, ...any) {},
 		}
-		fail(err)
+		if a.verbose {
+			ts.Logf, ts.UserLogf = log.Printf, log.Printf
+		}
+		again, err := a.waitAccess(ctx, ts, cfg, authKey != "")
+		if err != nil {
+			fail(ts, err)
+			return
+		}
+		if !again {
+			break
+		}
+		ts.Close() // Headscale forgets a waiting device, so start over with a new code
+	}
+	upCtx, upCancel := context.WithTimeout(ctx, 30*time.Second)
+	defer upCancel()
+	st, err := ts.Up(upCtx)
+	if err != nil {
+		fail(ts, err)
 		return
 	}
+	a.clearRequest()
 	if len(st.TailscaleIPs) == 0 {
-		fail(errors.New("the server gave this PC no address"))
+		fail(ts, errors.New("the server gave this PC no address"))
 		return
 	}
 	ip := st.TailscaleIPs[0]
 	ln, err := ts.Listen("tcp", ":"+port)
 	if err != nil {
-		fail(err)
+		fail(ts, err)
 		return
 	}
 	udp, err := ts.ListenPacket("udp", net.JoinHostPort(ip.String(), port))
 	if err != nil {
-		fail(err)
+		fail(ts, err)
 		return
 	}
 	a.mu.Lock()
-	a.ts, a.udp, a.selfIP, a.status = ts, udp, ip, "online"
+	a.ts, a.udp, a.selfIP, a.status, a.access, a.cancelJoin = ts, udp, ip, "online", nil, nil
 	a.mu.Unlock()
 	a.pushState()
 
@@ -439,7 +459,7 @@ func (a *App) pushState() {
 	}
 	sort.Slice(ps, func(i, j int) bool { return ps[i].IP < ps[j].IP })
 	st := map[string]any{"t": "state", "status": a.status, "error": a.lastErr, "me": a.me, "ip": a.selfIP.String(),
-		"server": a.cfg.Control, "peers": ps, "channels": channels, "rooms": rooms, "control": a.control.view(),
+		"server": cmp.Or(a.cfg.Control, defaultControl), "access": a.access, "peers": ps, "channels": channels, "rooms": rooms, "control": a.control.view(),
 		"viewers": a.media.viewerIPs(), "canBeControlled": injectorSupported}
 	ui := a.ui
 	a.mu.Unlock()

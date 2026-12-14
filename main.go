@@ -24,9 +24,13 @@ import (
 //go:embed web
 var webFS embed.FS
 
+// defaultControl is filled in for new people; they can still change it.
+const defaultControl = "https://khan.thegxl.com"
+
 type Config struct {
 	Control string `json:"control"` // Headscale address
 	Name    string `json:"name"`
+	Ask     string `json:"ask,omitempty"` // where to ask for access, if not <control>/undertail/join
 }
 
 func main() {

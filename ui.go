@@ -135,7 +135,11 @@ func (a *App) onUI(u *uiConn, m *uiMsg) {
 			a.mu.Unlock()
 			return
 		}
-		a.cfg = Config{Control: server, Name: name}
+		ask := ""
+		if a.cfg.Control == server {
+			ask = a.cfg.Ask
+		}
+		a.cfg = Config{Control: server, Name: name, Ask: ask}
 		a.me.Name = name
 		err = a.saveConfig()
 		a.mu.Unlock()
@@ -144,6 +148,14 @@ func (a *App) onUI(u *uiConn, m *uiMsg) {
 			return
 		}
 		go a.Join(strings.TrimSpace(m.Key))
+	case "cancelJoin":
+		a.mu.Lock()
+		cancel := a.cancelJoin
+		a.mu.Unlock()
+		if cancel != nil {
+			a.clearRequest()
+			cancel()
+		}
 	case "say":
 		text := strings.TrimSpace(m.Text)
 		if text == "" || !slices.Contains(channels, m.Channel) {

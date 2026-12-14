@@ -7,11 +7,22 @@
 <form id="setup" hidden>
   <h1>UnderTalk</h1>
   <p>Join your group's private network.</p>
+  <div id="fields">
   <label>Your name <input id="name" maxlength="24" required autocomplete="off"></label>
   <label>Server address <input id="server" placeholder="headscale.example.com" required autocomplete="off"></label>
-  <label>Join key <input id="key" type="password" autocomplete="off"></label>
-  <small>Ask whoever runs the server for a key. It's needed only the first time on this PC.</small>
-  <button id="join" class="primary">Join</button>
+  <details id="haveKey"><summary>I have a join key</summary>
+    <label>Join key <input id="key" type="password" autocomplete="off"></label>
+    <small>You get in right away, with no approval. The key isn't saved.</small></details>
+  <button id="join" class="primary">Ask to join</button>
+  </div>
+  <div id="waiting" hidden>
+    <p id="waitText" role="status"></p>
+    <p>Check code: <b id="checkCode"></b><br><small>The admin sees the same code next to your name.</small></p>
+    <div id="sendCode"><label>Registration code <input id="regCode" readonly></label>
+      <small>Codes last about 15 minutes. This page always shows the current one.</small>
+      <button type="button" id="copyCode">Copy code</button></div>
+    <button type="button" id="cancelJoin">Cancel</button>
+  </div>
   <p id="joinError" role="alert"></p>
 </form>
 <main id="app" hidden>

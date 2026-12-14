@@ -10,7 +10,7 @@ async function join(i, name, key) {
   const p = pages[i];
   await p.waitForSelector('#setup:not([hidden])');
   await p.evaluate(() => ['name', 'server', 'key'].forEach(i => document.getElementById(i).value = ''));
-  await p.type('#name', name); await p.type('#server', control); await p.type('#key', key); await p.click('#join');
+  await p.type('#name', name); await p.type('#server', control); await p.evaluate(() => haveKey.open = true); await p.type('#key', key); await p.click('#join');
 }
 try {
   for (const u of urls) {

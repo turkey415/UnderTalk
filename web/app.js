@@ -169,8 +169,13 @@ function render() {
   const online = S.status === 'online';
   $('setup').hidden = online; $('app').hidden = !online;
   if (!online) {
-    const j = S.status === 'joining';
-    $('join').disabled = j; $('join').textContent = j ? 'Joining…' : 'Join'; $('joinError').textContent = S.error || '';
+    const j = S.status === 'joining', w = S.access;
+    $('fields').hidden = !!w; $('waiting').hidden = !w;
+    if (w) {
+      $('waitText').textContent = w.approved ? 'Approved. Connecting…' : w.sent ? 'Your request was sent. You get in as soon as the admin approves it. Leave this open.' : "Couldn't send the request automatically. Send this code to the admin and leave this open.";
+      $('checkCode').textContent = w.check; $('regCode').value = w.code; $('sendCode').hidden = w.sent;
+    }
+    $('join').disabled = j; joinLabel(); $('joinError').textContent = S.error || '';
     if (!$('name').value) $('name').value = S.me.name; if (!$('server').value) $('server').value = S.server;
     return;
   }
@@ -235,6 +240,10 @@ setInterval(async () => {
   marks();
 }, 250);
 
+const joinLabel = () => { $('join').textContent = S?.status === 'joining' ? 'Joining…' : $('key').value ? 'Join' : 'Ask to join'; };
+$('key').oninput = joinLabel;
+$('cancelJoin').onclick = () => send({ t: 'cancelJoin' });
+$('copyCode').onclick = async () => { try { await navigator.clipboard.writeText($('regCode').value); toast('Copied'); } catch { $('regCode').select(); } };
 $('setup').onsubmit = e => { e.preventDefault(); send({ t: 'join', name: $('name').value, server: $('server').value, key: $('key').value }); $('key').value = ''; };
 $('composer').onsubmit = e => { e.preventDefault(); if ($('text').value.trim()) send({ t: 'say', channel, text: $('text').value }); $('text').value = ''; };
 $('mute').onclick = () => { const muted = !S.me.muted; mic?.getAudioTracks().forEach(t => t.enabled = !muted); send({ t: 'mute', muted }); };
