@@ -6,7 +6,7 @@ Chat, voice and screen sharing, with remote control by permission, over your own
 
 ## Use it
 
-1. Run `undertalk.exe` (Windows) or `undertalk-linux`. The window opens in your browser. Chrome or Edge is recommended.
+1. Run `undertalk.exe` (Windows) or `undertalk-linux`. The window opens in your browser. Chrome, Edge and Firefox work; to let others control your PC, share from Chrome or Edge, because Firefox doesn't say whether you shared a whole screen.
 2. Enter a name and press **Ask to join**. The server address is filled in.
 3. The admin presses Approve in UnderTail (Approvals page) after comparing the check code. You get in by yourself, as long as UnderTalk is open.
 
@@ -35,6 +35,10 @@ Closing the UnderTalk program quits it. Closing just the window leaves voice, en
 
 Sound from a shared screen, mouse capture for first-person games, an always-on node to hold messages when nobody is online, hardware video encoding, phones, and finding people on a LAN with no Headscale.
 
+## Artwork
+
+The scene and emblem were generated with ElevenLabs (GPT Image). Headings use Oxanium (SIL Open Font License, see `web/oxanium-LICENSE.txt`). `rsrc_windows_amd64.syso` puts `art/undertalk.ico` in the Windows program.
+
 ## Develop
 
 ```sh
@@ -42,4 +46,4 @@ go build .
 (cd e2e && npm i) && go test -v .   # needs Chrome and Node; the access test also needs ../undertail
 ```
 
-The end-to-end test runs three windows over a local network with a fake mic and screen. Remote input goes to a recorder, never to the real desktop.
+`FIREFOX=1` puts one of the three people on Firefox. The end-to-end test runs three windows over a local network with a fake mic and screen. Remote input goes to a recorder, never to the real desktop.

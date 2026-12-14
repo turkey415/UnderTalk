@@ -183,7 +183,7 @@ function render() {
   $('channels').replaceChildren(...S.channels.map(c => { const b = el('button', '', '# ' + c); b.setAttribute('aria-current', c === channel); b.onclick = () => { channel = c; render(); renderLog(); }; return b; }));
   $('text').placeholder = 'Message #' + channel;
   const person = (p, voice) => {
-    const d = el('div', 'person'); if (voice) { d.dataset.slot = p.slot ?? 'me'; d.append(el('i')); }
+    const d = el('div', 'person'); if (voice) { d.dataset.slot = p.slot ?? 'me'; const m = el('div', 'meter'); m.append(el('b'), el('b'), el('b')); d.append(m); }
     const n = el('span', '', p.name + (p.muted && p.voice ? ' (muted)' : '')); n.title = [p.user, p.host, p.ip].filter(Boolean).join(', '); d.append(n);
     if (voice && p.slot >= 0) {
       const v = el('input'); v.type = 'range'; v.max = 1; v.step = .05; v.value = vols[p.pub] ?? 1; v.setAttribute('aria-label', 'Volume for ' + p.name);
@@ -215,7 +215,7 @@ function render() {
   wasActive = active();
 
   const c = S.control, b = $('banner');
-  b.hidden = !(c.asking || c.opening || c.granted); b.replaceChildren();
+  b.hidden = !(c.asking || c.opening || c.granted); b.replaceChildren(); b.classList.toggle('live', !!c.granted);
   const btn = (t, cls, what, peer) => { const x = el('button', cls, t); x.onclick = () => send({ t: 'ctl', do: what, peer }); return x; };
   if (c.asking) b.append(el('span', '', `${nameOf(c.asking)} wants to control your mouse and keyboard. Only allow people you trust.`), btn('Allow', '', 'allow', c.asking), btn('Deny', 'primary', 'deny'));
   else if (c.opening) b.append(el('span', '', 'Answer the system prompt. Pick the same screen you are sharing.'), btn('Cancel', '', 'stop'));
@@ -227,18 +227,18 @@ function renderLog() {
   const L = $('log'), stick = L.scrollHeight - L.scrollTop - L.clientHeight < 60;
   const list = msgs.filter(m => m.channel === channel).slice(-500);
   L.replaceChildren(...(list.length ? list.map(m => {
-    const d = el('div', 'msg'), b = el('b', '', m.name); b.title = 'Key ' + m.pub.slice(0, 12);
+    const d = el('div', m.pub === S?.me.pub ? 'msg mine' : 'msg'), b = el('b', '', m.name); b.title = 'Key ' + m.pub.slice(0, 12);
     d.append(b, el('time', '', new Date(m.ts).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })), el('div', '', m.text)); return d;
   }) : [el('div', 'empty', 'No messages in #' + channel + ' yet')]));
   if (stick) L.scrollTop = L.scrollHeight;
 }
-const marks = () => document.querySelectorAll('.person[data-slot]').forEach(d => d.classList.toggle('talk', !!talking[d.dataset.slot]));
+const marks = () => document.querySelectorAll('.person[data-slot]').forEach(d => { const v = talking[d.dataset.slot] || 0; d.classList.toggle('talk', v > .02); d.style.setProperty('--v', Math.min(1, Math.sqrt(v) * 1.3).toFixed(2)); });
 setInterval(async () => {
   if (!S?.me.voice || !pc) return;
-  for (const p of S.peers) if (p.slot >= 0 && slotRx[p.slot]) (await slotRx[p.slot].getStats()).forEach(r => { if (r.type === 'inbound-rtp') talking[p.slot] = r.audioLevel > .02; });
-  if (mic) (await pc.getStats(mic.getAudioTracks()[0])).forEach(r => { if (r.type === 'media-source') talking.me = !S.me.muted && r.audioLevel > .02; });
+  for (const p of S.peers) if (p.slot >= 0 && slotRx[p.slot]) (await slotRx[p.slot].getStats()).forEach(r => { if (r.type === 'inbound-rtp') talking[p.slot] = r.audioLevel; });
+  if (mic) (await pc.getStats(mic.getAudioTracks()[0])).forEach(r => { if (r.type === 'media-source') talking.me = S.me.muted ? 0 : r.audioLevel; });
   marks();
-}, 250);
+}, 120);
 
 const joinLabel = () => { $('join').textContent = S?.status === 'joining' ? 'Joining…' : $('key').value ? 'Join' : 'Ask to join'; };
 $('key').oninput = joinLabel;

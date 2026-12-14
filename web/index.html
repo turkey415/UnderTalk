@@ -3,9 +3,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>UnderTalk</title>
+<link rel="icon" href="icon.png">
 <link rel="stylesheet" href="app.css">
-<form id="setup" hidden>
-  <h1>UnderTalk</h1>
+<form id="setup" hidden><div id="card">
+  <h1><img src="icon.png" alt="">UnderTalk</h1>
   <p>Join your group's private network.</p>
   <div id="fields">
   <label>Your name <input id="name" maxlength="24" required autocomplete="off"></label>
@@ -24,10 +25,10 @@
     <button type="button" id="cancelJoin">Cancel</button>
   </div>
   <p id="joinError" role="alert"></p>
-</form>
+</div></form>
 <main id="app" hidden>
   <aside>
-    <h1>UnderTalk</h1>
+    <h1><img src="icon.png" alt="">UnderTalk</h1>
     <h2>Channels</h2><nav id="channels"></nav>
     <h2>Voice</h2><div id="rooms"></div>
     <h2>Online</h2><div id="people"></div>

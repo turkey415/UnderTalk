@@ -14,10 +14,12 @@ async function join(i, name, key) {
 }
 try {
   for (const u of urls) {
-    const b = await puppeteer.launch({ executablePath: chrome, headless: true, defaultViewport: { width: 1280, height: 800 }, args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream=display-media-type=monitor', '--autoplay-policy=no-user-gesture-required', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
+    // FIREFOX=1 puts the second person, who watches and controls, on Firefox.
+    const b = process.env.FIREFOX && browsers.length === 1 ? await puppeteer.launch({ browser: 'firefox', executablePath: '/usr/bin/firefox', headless: true, defaultViewport: { width: 1280, height: 800 }, extraPrefsFirefox: { 'media.navigator.streams.fake': true, 'media.navigator.permission.disabled': true, 'media.autoplay.default': 0 } }) : await puppeteer.launch({ executablePath: chrome, headless: true, defaultViewport: { width: 1280, height: 800 }, args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream=display-media-type=monitor', '--autoplay-policy=no-user-gesture-required', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding'] });
     browsers.push(b); const p = await b.newPage(); pages.push(p);
     p.on('pageerror', e => { console.log('PAGE ERROR', e.message); process.exitCode = 1; });
     await p.goto(u);
+    await p.evaluate(() => { window.video = async () => { let o; (await pc.getStats()).forEach(r => { if (r.type === 'inbound-rtp' && r.kind === 'video') o = r; }); return o || {}; }; window.countFrames = async () => (await video()).framesDecoded || 0; });
   }
   const [ann, bob, cat] = pages;
   await join(0, 'Ann', 'good-key'); await join(1, 'Bob', 'good-key');
@@ -37,12 +39,13 @@ try {
   await click(ann, 'Share screen');
   await until(bob, () => S.peers.some(p => p.share.on && p.share.monitor), 'Bob sees that Ann shares');
   await click(bob, 'Watch');
-  await until(bob, () => V.videoWidth > 100 && V.getVideoPlaybackQuality().totalVideoFrames > 30, 'Bob sees moving video');
+  await until(bob, async () => V.videoWidth > 100 && await countFrames() > 30, 'Bob sees moving video');
   await join(2, 'Cat', 'good-key');
   await until(cat, () => S.status === 'online' && S.peers.length === 2, 'Cat joins');
   await until(cat, () => document.querySelector('#log').textContent.includes('hello'), 'Cat gets earlier messages');
   await click(cat, 'Watch');
-  await until(cat, () => V.videoWidth > 100 && V.getVideoPlaybackQuality().totalVideoFrames > 30, 'a second viewer joins mid-share');
+  await until(cat, async () => V.videoWidth > 100 && await countFrames() > 30, 'a second viewer joins mid-share');
+  for (const p of [bob, cat]) { const v = await p.evaluate(() => video()); ok(v.packetsLost === 0, `no false packet loss (${v.packetsLost} of ${v.packetsReceived})`); }
 
   // control: nothing before permission, refusal, then permission
   const r = await (await bob.$('#video')).boundingBox(), mx = r.x + r.width / 2, my = r.y + r.height / 2;
@@ -60,7 +63,9 @@ try {
   await until(cat, () => S.control.remoteState === '' && document.querySelector('#toast').textContent.includes('Someone else'), 'Cat is refused while Bob has control');
   await bob.mouse.click(mx, my);
   await bob.mouse.down(); await bob.mouse.down({ button: 'right' }); await bob.mouse.up({ button: 'right' }); await bob.mouse.up(); // two at once
-  await bob.mouse.wheel({ deltaY: 100 });
+  // Puppeteer's wheel doesn't reach the page in Firefox, which reports lines, not pixels.
+  if (process.env.FIREFOX) await bob.evaluate(() => V.dispatchEvent(new WheelEvent('wheel', { deltaY: 3, deltaMode: 1, cancelable: true })));
+  else await bob.mouse.wheel({ deltaY: 100 });
   await bob.keyboard.press('KeyA'); await bob.keyboard.down('ShiftLeft');
   await new Promise(r => setTimeout(r, 500));
   if (shots) { await bob.screenshot({ path: shots + '/control.png' }); await ann.screenshot({ path: shots + '/controlled.png' }); }
@@ -73,9 +78,9 @@ try {
   // share again, same viewer
   await click(ann, 'Share screen');
   await until(bob, () => S.peers.some(p => p.share.on), 'Ann shares again');
-  await bob.evaluate(() => window.f0 = V.getVideoPlaybackQuality().totalVideoFrames);
+  await bob.evaluate(async () => window.f0 = await countFrames());
   await click(bob, 'Watch');
-  await until(bob, () => V.getVideoPlaybackQuality().totalVideoFrames > f0 + 30, 'video works the second time');
+  await until(bob, async () => await countFrames() > f0 + 30, 'video works the second time');
   await browsers[0].close();
   await until(bob, () => { const a = S.peers.find(p => p.name === 'Ann'); return a && !a.share.on && !a.voice; }, "closing Ann's window ends her share and voice");
 } catch (e) { console.log(e.message); process.exitCode = 1; }

@@ -71,6 +71,9 @@ func (o *outTrack) write(b []byte) {
 		o.dTS = o.ts + o.step - p.Timestamp
 		o.seq, o.ts = o.seq+1, o.ts+o.step
 		o.ssrc, o.started = p.SSRC, true
+	} else if o.step == 3000 && int16(p.SequenceNumber+o.dSeq-o.seq) > 1 && isKeyframe(p.Payload) {
+		// The sharer skipped ahead for us. That is not loss, so close the gap.
+		o.dSeq = o.seq + 1 - p.SequenceNumber
 	}
 	p.SequenceNumber += o.dSeq
 	p.Timestamp += o.dTS
@@ -330,14 +333,17 @@ func isKeyframe(p []byte) bool {
 }
 
 func (m *Media) readScreen(t *webrtc.TrackRemote) {
+	var filler uint16
 	for {
 		p, _, err := t.ReadRTP()
 		if err != nil {
 			return
 		}
 		if len(p.Payload) == 0 {
+			filler++ // bandwidth probing, not picture; don't leave a gap that looks like loss
 			continue
 		}
+		p.SequenceNumber -= filler
 		p.Extension, p.Extensions, p.PaddingSize, p.Padding = false, nil, 0, false
 		b, err := p.Marshal()
 		if err != nil {
