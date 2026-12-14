@@ -90,7 +90,7 @@ func TestAskForAccess(t *testing.T) {
 	addr := l.Addr().(*net.TCPAddr)
 	l.Close()
 	tmp := t.TempDir()
-	conf := fmt.Sprintf("[headscale]\nurl = %q\napi_key = \"k\"\ndatabase = \"\"\npoll_seconds = 2\n[server]\nport = %d\ndata_dir = %q\nsecure_cookies = false\n",
+	conf := fmt.Sprintf("[headscale]\nurl = %q\napi_key = \"k\"\ndatabase = \"\"\npoll_seconds = 2\n[server]\nport = %d\ndata_dir = %q\nsecure_cookies = false\njoin_requests = true\n",
 		control.HTTPTestServer.URL, addr.Port, tmp+"/data")
 	os.WriteFile(tmp+"/u.toml", []byte(conf), 0o600)
 	tail := func(args ...string) *exec.Cmd {
